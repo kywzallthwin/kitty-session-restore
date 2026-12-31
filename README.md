@@ -22,6 +22,7 @@ A small user service, `kitty-session-save`, provides the missing trigger for eve
 - It holds a logind **shutdown delay inhibitor** (`mode=delay`) and polls `PreparingForShutdown`. That covers `systemctl reboot/poweroff`, `reboot`, `poweroff`, `shutdown`, and `sudo` variants. logind waits up to 5 seconds for delay locks (`InhibitDelayMaxUSec`).
 - It watches the session bus for `org.kde.Shutdown` method calls. That covers the KDE GUI logout/restart/shutdown buttons, firing before KWin closes windows.
 - On either trigger it calls the KDE portal backend's `queryCanEndSession`. The portal sends `query_end` to kitty, which saves its tabs to `~/.cache/kitty/saved-at-logout/` and restores them on the next launch.
+- After a successful query it calls `endSession`, moving the monitor to `ending`. kitty only acts when its session state *changes*, so this reset guarantees that a later trigger in the same login (for example after a cancelled logout) saves a fresh snapshot instead of being ignored as a duplicate `query_end`.
 
 The query adds about 0.1–1.5 seconds to a reboot or shutdown.
 
