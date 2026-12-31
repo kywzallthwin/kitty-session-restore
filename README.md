@@ -50,7 +50,7 @@ A distribution kitty 0.48 or older ignores the option (`Ignoring unknown config 
 ## Install
 
 ```bash
-git clone git@github.com:kywzallthwin/kitty-session-restore.git
+git clone https://github.com/kywzallthwin/kitty-session-restore.git
 cd kitty-session-restore
 ./install.sh
 ```
@@ -94,3 +94,7 @@ systemctl --user daemon-reload
 ```
 
 Remove this service once your Plasma version sends the portal signal itself and kitty restores tabs without it.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
