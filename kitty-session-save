@@ -1,0 +1,199 @@
+#!/usr/bin/env python3
+"""Ask kitty to save its tabs before logout, reboot or shutdown on KDE Plasma.
+
+kitty (0.50+) restores tabs after a logout only when the desktop portal sends
+the Inhibit session-state query_end signal. Plasma 6.8.x never sends it on its
+own (KDE bug 514571), so this daemon provides the trigger for all shutdown
+paths:
+
+* It holds a logind "shutdown" delay inhibitor and polls PreparingForShutdown.
+  That covers systemctl/reboot/poweroff/shutdown calls, which do not go through
+  Plasma at all.
+* It watches the session bus for org.kde.Shutdown method calls. That covers the
+  KDE logout/restart/shutdown GUI buttons, firing before Plasma closes kitty's
+  windows.
+
+When either fires it calls the KDE portal backend's queryCanEndSession method.
+The portal then sends query_end to kitty, which saves its tabs to
+~/.cache/kitty/saved-at-logout and restores them on its next start.
+"""
+
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+import dbus
+from dbus.mainloop.glib import DBusGMainLoop
+from gi.repository import GLib
+
+PORTAL_SERVICE = 'org.freedesktop.impl.portal.desktop.kde'
+PORTAL_PATH = '/org/kde/SessionState'
+PORTAL_IFACE = 'org.kde.SessionState'
+
+LOGIN1_SERVICE = 'org.freedesktop.login1'
+LOGIN1_PATH = '/org/freedesktop/login1'
+LOGIN1_IFACE = 'org.freedesktop.login1.Manager'
+INHIBITOR_WHO = 'kitty-session-save'
+INHIBITOR_WHY = 'Let kitty save its tabs before the session ends'
+
+QUERY_TIMEOUT = 3.0        # seconds; logind's delay limit is 5 s
+DEBOUNCE_SECONDS = 8.0     # avoid a second query when GUI logout also hits logind
+POLL_INTERVAL_MS = 100
+
+BUSCTL = shutil.which('busctl') or '/usr/bin/busctl'
+DBUS_MONITOR = shutil.which('dbus-monitor') or '/usr/bin/dbus-monitor'
+STDBUF = shutil.which('stdbuf')
+
+
+def log(msg):
+    print(f'kitty-session-save: {msg}', flush=True)
+
+
+class Saver:
+    def __init__(self):
+        self.last_query = 0.0
+        self.lock_fd = None
+        self.inhibitor_available = True
+        self.last_inhibitor_error = None
+        self.last_poll_error = None
+        self.login1_mgr = None
+        self.login1_props = None
+        self.monitor = None
+
+    # ---- ask the KDE portal to send query_end to kitty ----------------------
+    def query_portal(self, reason):
+        now = time.monotonic()
+        if now - self.last_query < DEBOUNCE_SECONDS:
+            log(f'skip query ({reason}): already asked {now - self.last_query:.1f}s ago')
+            return
+        self.last_query = now
+        log(f'asking kitty to save its tabs ({reason})')
+        try:
+            res = subprocess.run(
+                [BUSCTL, '--user', 'call', PORTAL_SERVICE, PORTAL_PATH, PORTAL_IFACE, 'queryCanEndSession'],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                timeout=QUERY_TIMEOUT,
+            )
+            if res.returncode != 0:
+                log('portal query failed: ' + res.stderr.decode(errors='replace').strip())
+        except subprocess.TimeoutExpired:
+            log('portal query timed out')
+        except OSError as e:
+            log(f'portal query failed: {e}')
+
+    # ---- logind delay inhibitor (covers systemctl reboot/poweroff etc.) -----
+    def _connect_login1(self):
+        if self.login1_props is None:
+            bus = dbus.SystemBus()
+            obj = bus.get_object(LOGIN1_SERVICE, LOGIN1_PATH)
+            self.login1_mgr = dbus.Interface(obj, LOGIN1_IFACE)
+            self.login1_props = dbus.Interface(obj, 'org.freedesktop.DBus.Properties')
+        return self.login1_props
+
+    def take_inhibitor(self):
+        if self.lock_fd is not None or not self.inhibitor_available:
+            return
+        try:
+            self._connect_login1()
+            fd = self.login1_mgr.Inhibit('shutdown', INHIBITOR_WHO, INHIBITOR_WHY, 'delay')
+            self.lock_fd = fd.take()
+            self.last_inhibitor_error = None
+            log('holding logind shutdown delay inhibitor')
+        except Exception as e:
+            if str(e) != self.last_inhibitor_error:
+                log(f'cannot hold logind delay inhibitor: {e}')
+                self.last_inhibitor_error = str(e)
+            self.inhibitor_available = False
+            GLib.timeout_add_seconds(15, self._retry_inhibitor)
+
+    def _retry_inhibitor(self):
+        self.inhibitor_available = True
+        self.take_inhibitor()
+        return False
+
+    def release_inhibitor(self):
+        if self.lock_fd is None:
+            return
+        try:
+            os.close(self.lock_fd)
+        except OSError:
+            pass
+        self.lock_fd = None
+        log('released logind shutdown delay inhibitor')
+
+    def poll_logind(self):
+        try:
+            preparing = bool(self._connect_login1().Get(LOGIN1_IFACE, 'PreparingForShutdown'))
+        except Exception as e:
+            if str(e) != self.last_poll_error:
+                log(f'cannot read logind state: {e}')
+                self.last_poll_error = str(e)
+            return True
+        self.last_poll_error = None
+        if preparing:
+            if self.lock_fd is not None:
+                self.query_portal('system shutdown/reboot requested')
+                self.release_inhibitor()
+        else:
+            self.take_inhibitor()
+        return True
+
+    # ---- KDE logout watcher (covers GUI buttons) ----------------------------
+    def watch_kde_logout(self):
+        cmd = []
+        if STDBUF:
+            cmd += [STDBUF, '-oL']
+        cmd += [DBUS_MONITOR, '--session', "type='method_call',interface='org.kde.Shutdown'"]
+        try:
+            self.monitor = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=1, text=True,
+            )
+        except OSError as e:
+            log(f'cannot start dbus-monitor; KDE logout buttons not covered: {e}')
+            return
+        log('watching org.kde.Shutdown calls on the session bus')
+        GLib.io_add_watch(
+            self.monitor.stdout, GLib.PRIORITY_DEFAULT,
+            GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR | GLib.IO_NVAL,
+            self._on_monitor_output,
+        )
+
+    def _on_monitor_output(self, stream, condition):
+        if condition & (GLib.IO_HUP | GLib.IO_ERR | GLib.IO_NVAL):
+            log('dbus-monitor exited; restarting in 2s')
+            GLib.timeout_add_seconds(2, self._restart_monitor)
+            return False
+        line = stream.readline()
+        if not line:
+            return True
+        if 'member=logout' in line:
+            self.query_portal('KDE logout/restart/shutdown requested')
+        return True
+
+    def _restart_monitor(self):
+        self.watch_kde_logout()
+        return False
+
+
+def main():
+    if not (os.path.exists(BUSCTL) or shutil.which('busctl')):
+        log('busctl not found; exiting')
+        return 1
+    DBusGMainLoop(set_as_default=True)
+    saver = Saver()
+    saver.take_inhibitor()
+    GLib.timeout_add(POLL_INTERVAL_MS, saver.poll_logind)
+    saver.watch_kde_logout()
+    loop = GLib.MainLoop()
+    try:
+        loop.run()
+    except KeyboardInterrupt:
+        pass
+    saver.release_inhibitor()
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -1,0 +1,13 @@
+[Unit]
+Description=Ask kitty to save its tabs before logout, reboot or shutdown
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/kitty-session-save
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target
