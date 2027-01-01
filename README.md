@@ -1,6 +1,16 @@
 # kitty session restore on KDE Plasma 6.8
 
-This repository holds my working setup for restoring kitty tabs and scrollback after a reboot, shutdown or logout on Fedora with KDE Plasma (Wayland).
+This repository holds my working setup for restoring kitty tabs and scrollback after a reboot, shutdown or logout on Linux with KDE Plasma (Wayland). It was developed and tested on Fedora 45.
+
+## Compatibility
+
+- **Tested:** Fedora 45, KDE Plasma 6.8.4 on Wayland, KWin 6.8.4, systemd 262, Python 3.15, kitty 0.51.1.
+- **Expected to work:** other systemd-based distributions running KDE Plasma 6.8.x on Wayland with `xdg-desktop-portal-kde` exposing `org.kde.SessionState` — for example Fedora KDE, Arch/EndeavourOS/CachyOS, openSUSE Tumbleweed, KDE Linux, or Kubuntu/KDE neon once based on Plasma 6.8.x.
+- **Desktop environments:** KDE Plasma only. Not GNOME, XFCE, Cinnamon, MATE, LXQt, Sway, or Hyprland. KDE on X11 is untested.
+- **Not supported as-is:** non-systemd distributions, non-Linux systems, NixOS/Guix path layouts, or Plasma versions without the KDE portal method.
+- **Note:** Plasma 6.9+ fixes the underlying issue, so this helper is expected to be unnecessary there.
+
+Only Fedora 45 KDE Plasma 6.8.4 Wayland has been tested; other distributions and desktops are expected to work only where the requirements above are met.
 
 ## The problem
 
